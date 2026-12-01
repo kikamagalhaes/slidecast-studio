@@ -55,6 +55,7 @@ from app.core.pdf_processor import inspect_pdf, render_thumbnail, PresentationIn
 from app.core.subtitles_generator import SUPPORTED_LANGUAGES
 from app.core.meeting_recorder import ScreenRecordingProcess
 from app.core.clone_manager import get_active_clone, list_clones
+from app.ui.camera_preview_widget import CameraPreviewWidget
 from app.ui.teleprompter_widget import TeleprompterWidget
 from app.ui.dialogs.generate_cover_dialog import GenerateCoverDialog
 from app.ui.dialogs.avatar_calibration_dialog import AvatarCalibrationDialog
@@ -721,10 +722,11 @@ def build_setup_view(view) -> QWidget:
 
     # Cam
     cam_box = QVBoxLayout()
+    cam_box.setSpacing(6)
     view.chk_enable_camera = QCheckBox("Habilitar Câmera / Webcam")
     apply_style(view.chk_enable_camera, "font-weight: 600; color: @text@;")
     view.chk_enable_camera.setChecked(False)
-    view.chk_enable_camera.setToolTip("Desmarque para gravar a aula mostrando apenas os slides em tela cheia com a narração.")
+    view.chk_enable_camera.setToolTip("Marque para ativar sua webcam ao vivo na aula e incluí-la no vídeo final.")
 
     cam_hdr = QHBoxLayout()
     lbl_cam = QLabel("Dispositivo de Câmera:")
@@ -739,20 +741,43 @@ def build_setup_view(view) -> QWidget:
 
     view.combo_cams = QComboBox()
     view.combo_cams.setEnabled(False)
+    view.combo_cams.currentIndexChanged.connect(view._on_camera_selection_changed)
 
-    def _on_cam_toggled(checked: bool):
-        view.combo_cams.setEnabled(checked)
-        if checked:
-            view._refresh_audio_and_video_devices()
+    view.chk_enable_camera.toggled.connect(view._on_camera_toggle)
 
-    view.chk_enable_camera.toggled.connect(_on_cam_toggled)
+    cam_status_row = QHBoxLayout()
+    cam_status_row.setSpacing(8)
+    view.lbl_cam_status = QLabel("Câmera desligada")
+    view.lbl_cam_status.setWordWrap(True)
+    apply_style(view.lbl_cam_status, "color: @muted@; font-size: 11px; font-weight: 600;")
+
+    view.btn_retry_camera = QPushButton("Tentar novamente")
+    view.btn_retry_camera.setCursor(Qt.PointingHandCursor)
+    apply_style(view.btn_retry_camera, "background: @surface_alt@; color: @primary@; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 4px;")
+    view.btn_retry_camera.clicked.connect(view._retry_camera)
+    view.btn_retry_camera.hide()
+
+    view.chk_mirror_preview = QCheckBox("Espelhar prévia")
+    view.chk_mirror_preview.setChecked(True)
+    view.chk_mirror_preview.setToolTip("Espelha apenas a visualização local. O vídeo final preserva a orientação real da câmera.")
+    apply_style(view.chk_mirror_preview, "color: @muted@; font-size: 11px;")
+    view.chk_mirror_preview.toggled.connect(view._on_mirror_preview_toggled)
+
+    cam_status_row.addWidget(view.lbl_cam_status, stretch=1)
+    cam_status_row.addWidget(view.btn_retry_camera)
+    cam_status_row.addWidget(view.chk_mirror_preview)
+
+    view.setup_cam_preview = CameraPreviewWidget(view, mirror_preview=True, compact=False)
+    view.setup_cam_preview.setFixedHeight(196)
 
     cam_box.addWidget(view.chk_enable_camera)
     cam_box.addLayout(cam_hdr)
     cam_box.addWidget(view.combo_cams)
+    cam_box.addLayout(cam_status_row)
+    cam_box.addWidget(view.setup_cam_preview)
 
     dev_grid.addLayout(mic_box, stretch=1)
-    dev_grid.addLayout(cam_box, stretch=1)
+    dev_grid.addLayout(cam_box, stretch=2)
     cd_layout.addLayout(dev_grid)
     p3_lay.addWidget(view.card_dev)
 
@@ -1075,10 +1100,27 @@ def build_studio_view(view) -> QWidget:
     apply_style(view.lbl_rec_timer, "font-size: 18px; font-weight: 800; color: @text@; padding: 2px 8px; background: @surface_alt@; border-radius: 6px;")
 
     top_bar.addWidget(btn_leave)
-    top_bar.addSpacing(16)
+    top_bar.addSpacing(12)
     top_bar.addWidget(view.lbl_rec_indicator)
     top_bar.addWidget(view.lbl_rec_timer)
+    top_bar.addSpacing(10)
+
+    view.lbl_studio_cam_status = QLabel("⚪ Câmera desligada")
+    apply_style(view.lbl_studio_cam_status, "font-size: 12px; font-weight: 600; color: @muted@; padding: 3px 8px; background: @surface_alt@; border-radius: 6px;")
+    top_bar.addWidget(view.lbl_studio_cam_status)
+
     top_bar.addStretch()
+
+    view.studio_combo_cams = QComboBox()
+    view.studio_combo_cams.setMaximumWidth(210)
+    view.studio_combo_cams.setToolTip("Selecionar câmera no estúdio")
+    view.studio_combo_cams.currentIndexChanged.connect(view._on_studio_camera_selection_changed)
+    top_bar.addWidget(view.studio_combo_cams)
+
+    view.btn_studio_toggle_camera = QPushButton("📷 Ativar câmera")
+    view.btn_studio_toggle_camera.setCursor(Qt.PointingHandCursor)
+    view.btn_studio_toggle_camera.clicked.connect(view._toggle_camera_from_studio)
+    top_bar.addWidget(view.btn_studio_toggle_camera)
 
     view.btn_studio_toggle_prompter = QPushButton("📝 Teleprompter Visível")
     view.btn_studio_toggle_prompter.setCursor(Qt.PointingHandCursor)
@@ -1087,11 +1129,25 @@ def build_studio_view(view) -> QWidget:
 
     layout.addLayout(top_bar)
 
+    # Non-blocking camera runtime warning banner (hidden unless camera fails mid-session)
+    view.lbl_studio_cam_warning = QLabel("")
+    view.lbl_studio_cam_warning.setWordWrap(True)
+    apply_style(
+        view.lbl_studio_cam_warning,
+        "background-color: @surface_alt@; color: @danger@; border: 1px solid @danger@; "
+        "border-radius: 6px; padding: 6px 10px; font-size: 12px; font-weight: 600;",
+    )
+    view.lbl_studio_cam_warning.hide()
+    layout.addWidget(view.lbl_studio_cam_warning)
+
     # Teleprompter Widget (Top Center, eye level right below webcam)
     view.prompter = TeleprompterWidget(view)
     layout.addWidget(view.prompter, alignment=Qt.AlignHCenter)
 
-    # Slide Area (Center Display)
+    # Stage Row: Slide Area + Live Camera PiP Panel
+    stage_row = QHBoxLayout()
+    stage_row.setSpacing(12)
+
     view.slide_display_frame = QFrame()
     apply_style(view.slide_display_frame, "background-color: @surface@; border: 1px solid @border@; border-radius: 10px;")
     sdf_layout = QVBoxLayout(view.slide_display_frame)
@@ -1103,7 +1159,40 @@ def build_studio_view(view) -> QWidget:
     view.lbl_live_slide.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
     sdf_layout.addWidget(view.lbl_live_slide)
 
-    layout.addWidget(view.slide_display_frame, stretch=1)
+    stage_row.addWidget(view.slide_display_frame, stretch=1)
+
+    view.studio_cam_panel = QFrame()
+    view.studio_cam_panel.setFixedWidth(264)
+    apply_style(view.studio_cam_panel, "background-color: @surface_alt@; border: 1px solid @border@; border-radius: 10px;")
+    scp_lay = QVBoxLayout(view.studio_cam_panel)
+    scp_lay.setContentsMargins(8, 8, 8, 8)
+    scp_lay.setSpacing(6)
+
+    scp_hdr = QHBoxLayout()
+    lbl_scp = QLabel("📹 Câmera ao vivo")
+    apply_style(lbl_scp, "font-size: 12px; font-weight: 700; color: @text@;")
+    view.btn_studio_retry_camera = QPushButton("↻")
+    view.btn_studio_retry_camera.setToolTip("Atualizar câmeras e tentar novamente")
+    view.btn_studio_retry_camera.setFixedWidth(28)
+    view.btn_studio_retry_camera.setCursor(Qt.PointingHandCursor)
+    view.btn_studio_retry_camera.clicked.connect(view._retry_camera)
+    scp_hdr.addWidget(lbl_scp)
+    scp_hdr.addStretch()
+    scp_hdr.addWidget(view.btn_studio_retry_camera)
+    scp_lay.addLayout(scp_hdr)
+
+    view.studio_cam_preview = CameraPreviewWidget(view, mirror_preview=True, compact=True)
+    view.studio_cam_preview.setFixedHeight(160)
+    scp_lay.addWidget(view.studio_cam_preview)
+
+    view.lbl_studio_cam_detail = QLabel("Ative a câmera para aparecer no canto do vídeo da aula.")
+    view.lbl_studio_cam_detail.setWordWrap(True)
+    apply_style(view.lbl_studio_cam_detail, "font-size: 11px; color: @muted@;")
+    scp_lay.addWidget(view.lbl_studio_cam_detail)
+    scp_lay.addStretch()
+
+    stage_row.addWidget(view.studio_cam_panel)
+    layout.addLayout(stage_row, stretch=1)
 
     # Slide Navigation Bar
     view.nav_slide_bar_widget = QWidget()

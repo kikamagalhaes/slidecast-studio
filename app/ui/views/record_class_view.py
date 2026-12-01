@@ -9,6 +9,7 @@ from typing import List, Optional, Tuple
 
 from PySide6.QtCore import Qt, QSize, QTimer, QUrl, Signal
 from PySide6.QtGui import QPixmap, QImage, QKeyEvent, QPainter
+from PySide6.QtWidgets import QApplication
 from PySide6.QtMultimedia import (
     QMediaDevices,
     QAudioInput,
@@ -44,6 +45,11 @@ from PySide6.QtWidgets import (
 
 import pymupdf
 
+from app.core.camera_capture import (
+    CAMERA_STATE_LABELS,
+    CameraCaptureController,
+    CameraState,
+)
 from app.core.ffmpeg_utils import format_duration, get_video_duration
 from app.core.config_manager import get_gemini_api_key
 from app.core.pdf_processor import inspect_pdf, render_thumbnail, PresentationInfo
@@ -79,6 +85,7 @@ class RecordClassView(QWidget):
         super().__init__(parent)
         self.pdf_info: Optional[PresentationInfo] = None
         self.cover_image_path: Optional[str] = None
+        self.custom_bg_path: Optional[str] = None
         self.bgm_path: Optional[str] = None
         self.output_video_path: Optional[str] = None
         self.worker = None
@@ -109,18 +116,33 @@ class RecordClassView(QWidget):
         self.segment_dir = None
         self.pen_overlay = None
 
-        # Live Recording State
+        # Live Recording State (monotonic active-time tracking for pause/resume sync)
         self.current_slide_idx = 0
         self.is_recording = False
+        self._is_paused = False
         self.record_start_time = 0.0
         self.slide_start_time = 0.0
+        self._record_mono_start = 0.0
+        self._pause_mono_start = 0.0
+        self._paused_total_sec = 0.0
+        self._slide_active_start = 0.0
+        self._segment_active_start = 0.0
         self.recorded_slide_durations: List[float] = []
+        self.audio_temp_path: Optional[str] = None
+        self.camera_temp_path: Optional[str] = None
+        self.recorded_camera_path: Optional[str] = None
+        self._camera_recording_active = False
+        self._audio_recording_error: Optional[str] = None
 
-        # Recording session & recorder
+        # Camera controller (verified live frames + FFmpeg recording)
+        self.camera_controller = CameraCaptureController(self)
+
+        # Recording session & recorder (audio narration)
         self.capture_session = QMediaCaptureSession(self)
         self.audio_input = QAudioInput(self)
         self.capture_session.setAudioInput(self.audio_input)
         self.recorder = QMediaRecorder(self)
+        self.recorder.errorOccurred.connect(self._on_audio_recorder_error)
         self.capture_session.setRecorder(self.recorder)
 
         # Timer for recording duration
@@ -151,20 +173,46 @@ class RecordClassView(QWidget):
         self.pen_overlay.state = self.studio
         self.pen_overlay.raise_()
         QTimer.singleShot(300, self._sync_pen_geometry)
+
+        # Wire camera controller signals to both setup and studio previews
+        self.camera_controller.frame_ready.connect(self._on_camera_frame)
+        self.camera_controller.state_changed.connect(self._on_camera_state_changed)
+        self.camera_controller.devices_changed.connect(self._on_camera_devices_changed)
+        self.camera_controller.recording_error.connect(self._on_camera_recording_error)
+        self.camera_controller.metrics_updated.connect(self._on_camera_metrics_updated)
+
         self._refresh_active_clone_ui()
         self._refresh_audio_and_video_devices()
 
-        # Connect dynamic hardware change signals
+        # Connect dynamic audio/video hardware change signals on a real instance
+        self.media_devices = QMediaDevices(self)
         try:
-            QMediaDevices.videoInputsChanged.connect(self._refresh_audio_and_video_devices)
-            QMediaDevices.audioInputsChanged.connect(self._refresh_audio_and_video_devices)
-        except Exception:
-            pass
+            self.media_devices.audioInputsChanged.connect(self._refresh_audio_and_video_devices)
+        except Exception as exc:
+            logger.debug("audioInputsChanged signal unavailable: %s", exc)
 
     def showEvent(self, event):
         super().showEvent(event)
         self._refresh_audio_and_video_devices()
         self._refresh_active_clone_ui()
+        if (
+            self.presenter_mode == "live"
+            and hasattr(self, "chk_enable_camera")
+            and self.chk_enable_camera.isChecked()
+            and not self.camera_controller.is_active
+            and self.camera_controller.state != CameraState.STARTING
+        ):
+            self.camera_controller.start_camera(self._selected_camera_device())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_pen_geometry()
+
+    def release_camera(self):
+        """Release webcam hardware safely when leaving view or closing app."""
+        if self.camera_controller.is_recording:
+            self.camera_controller.stop_recording(discard=False)
+        self.camera_controller.stop_camera()
 
     def _build_ui(self):
         root_layout = QVBoxLayout(self)
@@ -330,6 +378,7 @@ class RecordClassView(QWidget):
             return
         if self.radio_pres_clone.isChecked():
             self.presenter_mode = "clone"
+            self.release_camera()
             self.card_clone_status.show()
             self.card_dev.hide()
             if hasattr(self, "card_clone_dev_hint"):
@@ -349,53 +398,222 @@ class RecordClassView(QWidget):
             self.ct_title.setText("4. Roteiro da Aula para o Teleprompter (Opcional)")
             self.ct_sub.setText("Cole o roteiro abaixo. Ele rolará no topo da tela durante a gravação para você ler olhando para a câmera:")
 
+    @staticmethod
+    def _device_id_bytes(dev) -> Optional[bytes]:
+        if dev is None:
+            return None
+        try:
+            return bytes(dev.id())
+        except Exception:
+            return None
+
+    def _populate_camera_combos(self, video_devs: list) -> None:
+        combos = [c for c in (getattr(self, "combo_cams", None), getattr(self, "studio_combo_cams", None)) if c is not None]
+        if not combos:
+            return
+
+        selected_id = self._device_id_bytes(self.combo_cams.currentData()) if hasattr(self, "combo_cams") else None
+        for combo in combos:
+            combo.blockSignals(True)
+            combo.clear()
+            if video_devs:
+                matched_idx = 0
+                for idx, cam in enumerate(video_devs):
+                    combo.addItem(f"📹 {cam.description()}", cam)
+                    if selected_id is not None and self._device_id_bytes(cam) == selected_id:
+                        matched_idx = idx
+                combo.setCurrentIndex(matched_idx)
+            else:
+                combo.addItem("Nenhuma câmera detectada", None)
+            combo.blockSignals(False)
+
     def _refresh_audio_and_video_devices(self):
         # Refresh Mics
-        curr_mic_data = self.combo_mics.currentData() if hasattr(self, "combo_mics") else None
+        curr_mic_id = self._device_id_bytes(self.combo_mics.currentData()) if hasattr(self, "combo_mics") else None
         if hasattr(self, "combo_mics"):
             self.combo_mics.blockSignals(True)
             self.combo_mics.clear()
             audio_devs = QMediaDevices.audioInputs()
             if audio_devs:
-                for d in audio_devs:
+                matched_idx = 0
+                for idx, d in enumerate(audio_devs):
                     self.combo_mics.addItem(f"🎙️ {d.description()}", d)
-                if curr_mic_data:
-                    idx = self.combo_mics.findData(curr_mic_data)
-                    if idx >= 0:
-                        self.combo_mics.setCurrentIndex(idx)
+                    if curr_mic_id is not None and self._device_id_bytes(d) == curr_mic_id:
+                        matched_idx = idx
+                self.combo_mics.setCurrentIndex(matched_idx)
             else:
                 self.combo_mics.addItem("Microfone Padrão do Sistema", None)
             self.combo_mics.blockSignals(False)
 
-        # Refresh Cams
-        curr_cam_data = self.combo_cams.currentData() if hasattr(self, "combo_cams") else None
-        if hasattr(self, "combo_cams"):
-            self.combo_cams.blockSignals(True)
-            self.combo_cams.clear()
-            video_devs = QMediaDevices.videoInputs()
-            if video_devs:
-                for cam in video_devs:
-                    self.combo_cams.addItem(f"📹 {cam.description()}", cam)
-                if curr_cam_data:
-                    idx = self.combo_cams.findData(curr_cam_data)
-                    if idx >= 0:
-                        self.combo_cams.setCurrentIndex(idx)
-            else:
-                # Fallback inspection on Linux
-                v4l_path = Path("/sys/class/video4linux")
-                v4l_found = []
-                if v4l_path.exists():
-                    for dev in sorted(v4l_path.glob("video*")):
-                        name_file = dev / "name"
-                        if name_file.exists():
-                            dev_name = name_file.read_text().strip()
-                            v4l_found.append(f"{dev_name} ({dev.name})")
+        # Refresh Cams from controller (works with real devices and test providers)
+        video_devs = self.camera_controller.list_devices()
+        self._populate_camera_combos(video_devs)
+        if not video_devs and self.chk_enable_camera.isChecked() and not self.camera_controller.is_active:
+            self._on_camera_state_changed(
+                CameraState.NO_CAMERA,
+                "Nenhuma câmera encontrada. Você pode continuar gravando a aula apenas com slides e áudio.",
+            )
 
-                if v4l_found:
-                    self.combo_cams.addItem(f"📹 {v4l_found[0]}", None)
-                else:
-                    self.combo_cams.addItem("Nenhuma câmera detectada", None)
+    def _on_camera_devices_changed(self, video_devs: list):
+        self._populate_camera_combos(video_devs)
+
+    def _selected_camera_device(self):
+        if hasattr(self, "combo_cams"):
+            return self.combo_cams.currentData()
+        return None
+
+    def _on_camera_toggle(self, checked: bool):
+        if hasattr(self, "combo_cams"):
+            self.combo_cams.setEnabled(checked)
+        if checked:
+            self._refresh_audio_and_video_devices()
+            self.camera_controller.start_camera(self._selected_camera_device())
+        else:
+            self.camera_controller.stop_camera()
+            if hasattr(self, "lbl_studio_cam_warning"):
+                self.lbl_studio_cam_warning.hide()
+
+    def _on_camera_selection_changed(self, index: int):
+        if index < 0:
+            return
+        if hasattr(self, "studio_combo_cams") and index < self.studio_combo_cams.count():
+            self.studio_combo_cams.blockSignals(True)
+            self.studio_combo_cams.setCurrentIndex(index)
+            self.studio_combo_cams.blockSignals(False)
+        if self.chk_enable_camera.isChecked() and not self._is_recording_or_paused():
+            self.camera_controller.switch_camera(self._selected_camera_device())
+
+    def _on_studio_camera_selection_changed(self, index: int):
+        if index < 0:
+            return
+        if hasattr(self, "combo_cams") and index < self.combo_cams.count():
+            self.combo_cams.blockSignals(True)
+            self.combo_cams.setCurrentIndex(index)
             self.combo_cams.blockSignals(False)
+        if self.chk_enable_camera.isChecked() and not self._is_recording_or_paused():
+            self.camera_controller.switch_camera(self._selected_camera_device())
+
+    def _toggle_camera_from_studio(self):
+        if self._is_recording_or_paused():
+            QMessageBox.information(
+                self,
+                "Gravação em andamento",
+                "Finalize a gravação antes de ativar ou desativar a câmera.",
+            )
+            return
+        self.chk_enable_camera.setChecked(not self.chk_enable_camera.isChecked())
+
+    def _retry_camera(self):
+        self._refresh_audio_and_video_devices()
+        if not self.chk_enable_camera.isChecked():
+            self.chk_enable_camera.setChecked(True)
+            return
+        self.camera_controller.start_camera(self._selected_camera_device())
+
+    def _on_mirror_preview_toggled(self, checked: bool):
+        if hasattr(self, "setup_cam_preview"):
+            self.setup_cam_preview.set_mirror_preview(checked)
+        if hasattr(self, "studio_cam_preview"):
+            self.studio_cam_preview.set_mirror_preview(checked)
+
+    def _on_camera_frame(self, image: QImage):
+        if hasattr(self, "setup_cam_preview"):
+            self.setup_cam_preview.set_frame(image)
+        if hasattr(self, "studio_cam_preview"):
+            self.studio_cam_preview.set_frame(image)
+
+    def _on_camera_metrics_updated(self, metrics: dict):
+        w = metrics.get("width", 0)
+        h = metrics.get("height", 0)
+        fps = metrics.get("fps", 0.0)
+        if w > 0 and h > 0:
+            state = self.camera_controller.state
+            prefix = "Câmera gravando" if state == CameraState.RECORDING else "Câmera ativa"
+            detail = f"{prefix} · {w}×{h} · {fps:.0f} fps"
+            if hasattr(self, "lbl_cam_status") and state in (CameraState.ACTIVE, CameraState.RECORDING):
+                self.lbl_cam_status.setText(detail)
+            if hasattr(self, "lbl_studio_cam_detail") and state in (CameraState.ACTIVE, CameraState.RECORDING):
+                self.lbl_studio_cam_detail.setText(detail)
+
+    def _on_camera_state_changed(self, state: CameraState, message: str):
+        if hasattr(self, "setup_cam_preview"):
+            self.setup_cam_preview.set_state(state, message)
+        if hasattr(self, "studio_cam_preview"):
+            self.studio_cam_preview.set_state(state, message)
+
+        is_error_like = state in (
+            CameraState.NO_CAMERA,
+            CameraState.PERMISSION_DENIED,
+            CameraState.IN_USE,
+            CameraState.ERROR,
+        )
+        if hasattr(self, "btn_retry_camera"):
+            self.btn_retry_camera.setVisible(is_error_like)
+
+        color_token = "@muted@"
+        studio_badge = "⚪ Câmera desligada"
+        if state == CameraState.RECORDING:
+            color_token = "@danger@"
+            studio_badge = "🔴 Câmera gravando"
+        elif state == CameraState.ACTIVE:
+            color_token = "@success@"
+            studio_badge = "🟢 Câmera ativa"
+        elif state == CameraState.PAUSED:
+            color_token = "@warning@"
+            studio_badge = "⏸ Câmera pausada"
+        elif state == CameraState.STARTING:
+            color_token = "@primary@"
+            studio_badge = "⏳ Iniciando câmera..."
+        elif is_error_like:
+            color_token = "@danger@"
+            studio_badge = f"⚠️ {CAMERA_STATE_LABELS[state]}"
+
+        if hasattr(self, "lbl_cam_status"):
+            self.lbl_cam_status.setText(message)
+            apply_style(self.lbl_cam_status, f"color: {color_token}; font-size: 11px; font-weight: 600;")
+
+        if hasattr(self, "lbl_studio_cam_status"):
+            self.lbl_studio_cam_status.setText(studio_badge)
+            apply_style(
+                self.lbl_studio_cam_status,
+                f"font-size: 12px; font-weight: 700; color: {color_token}; padding: 3px 8px; background: @surface_alt@; border-radius: 6px;",
+            )
+
+        if hasattr(self, "lbl_studio_cam_detail"):
+            self.lbl_studio_cam_detail.setText(message)
+
+        if hasattr(self, "btn_studio_toggle_camera"):
+            cam_on = self.chk_enable_camera.isChecked()
+            self.btn_studio_toggle_camera.setText("📷 Desativar câmera" if cam_on else "📷 Ativar câmera")
+
+    def _on_camera_recording_error(self, message: str):
+        logger.warning("Studio camera recording error: %s", message)
+        if hasattr(self, "lbl_studio_cam_warning"):
+            self.lbl_studio_cam_warning.setText(f"⚠️ Câmera interrompida: {message}")
+            self.lbl_studio_cam_warning.show()
+
+    def _on_audio_recorder_error(self, error, error_string: str):
+        logger.error("Audio recorder error (%s): %s", error, error_string)
+        self._audio_recording_error = error_string or str(error)
+
+    def _is_recording_or_paused(self) -> bool:
+        return bool(self.is_recording or self._is_paused)
+
+    def _active_recording_elapsed(self) -> float:
+        if self._record_mono_start <= 0.0:
+            return 0.0
+        now = self._pause_mono_start if (self._is_paused and self._pause_mono_start > 0.0) else time.monotonic()
+        return max(0.0, (now - self._record_mono_start) - self._paused_total_sec)
+
+    def _wait_audio_recorder_stopped(self, timeout_ms: int = 5000) -> None:
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while self.recorder.recorderState() != QMediaRecorder.RecorderState.StoppedState:
+            if time.monotonic() >= deadline:
+                logger.warning("Timed out waiting for QMediaRecorder to finalize audio file.")
+                break
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
 
     def _refresh_active_clone_ui(self):
         clone = get_active_clone()
@@ -737,19 +955,37 @@ class RecordClassView(QWidget):
         if selected_audio_dev:
             self.audio_input.setDevice(selected_audio_dev)
 
+        # Ensure live camera preview matches user selection
+        self._refresh_audio_and_video_devices()
+        if hasattr(self, "lbl_studio_cam_warning"):
+            self.lbl_studio_cam_warning.hide()
+        if self.chk_enable_camera.isChecked():
+            if not self.camera_controller.is_active and self.camera_controller.state != CameraState.STARTING:
+                self.camera_controller.start_camera(self._selected_camera_device())
+        else:
+            self.camera_controller.stop_camera()
+        self._on_camera_state_changed(self.camera_controller.state, self.camera_controller.status_message)
+
         # Reset indicators
+        self._is_paused = False
         self.lbl_rec_indicator.setText("⚪ Não Gravando")
         apply_style(self.lbl_rec_indicator, "font-weight: 700; color: @muted@; font-size: 13px;")
         self.lbl_rec_timer.setText("00:00:00")
         self.btn_rec_start.setEnabled(True)
         self.btn_rec_pause.setEnabled(False)
+        self.btn_rec_pause.setText("⏸ Pausar")
         self.btn_rec_finish.setEnabled(False)
+        if hasattr(self, "studio_combo_cams"):
+            self.studio_combo_cams.setEnabled(True)
+        if hasattr(self, "btn_studio_toggle_camera"):
+            self.btn_studio_toggle_camera.setEnabled(True)
 
         # Switch to live studio
         self.stack.setCurrentIndex(1)
+        QTimer.singleShot(50, self._sync_pen_geometry)
 
     def _leave_studio(self):
-        if self.is_recording:
+        if self._is_recording_or_paused():
             reply = QMessageBox.question(
                 self,
                 "Gravação em Andamento",
@@ -799,10 +1035,11 @@ class RecordClassView(QWidget):
             return
         if self.current_slide_idx < self.pdf_info.page_count - 1:
             if self.is_recording:
-                now = time.time()
-                dur = now - self.slide_start_time
+                active_now = self._active_recording_elapsed()
+                dur = max(0.1, active_now - self._slide_active_start)
                 self.recorded_slide_durations.append(dur)
-                self.slide_start_time = now
+                self._slide_active_start = active_now
+                self.slide_start_time = time.time()
 
             self.current_slide_idx += 1
             self._update_slide_display()
@@ -811,10 +1048,11 @@ class RecordClassView(QWidget):
     def _go_prev_slide(self):
         if self.current_slide_idx > 0:
             if self.is_recording:
-                now = time.time()
-                dur = now - self.slide_start_time
+                active_now = self._active_recording_elapsed()
+                dur = max(0.1, active_now - self._slide_active_start)
                 self.recorded_slide_durations.append(dur)
-                self.slide_start_time = now
+                self._slide_active_start = active_now
+                self.slide_start_time = time.time()
 
             self.current_slide_idx -= 1
             self._update_slide_display()
@@ -854,7 +1092,10 @@ class RecordClassView(QWidget):
 
             self.screen_recorder.start()
             self.is_recording = True
+            self._is_paused = False
             self.record_start_time = time.time()
+            self._record_mono_start = time.monotonic()
+            self._paused_total_sec = 0.0
 
             self.lbl_rec_indicator.setText("🔴 GRAVANDO TELA DO TUTORIAL")
             apply_style(self.lbl_rec_indicator, "font-weight: 800; color: @danger@; font-size: 13px;")
@@ -865,47 +1106,100 @@ class RecordClassView(QWidget):
             self.btn_rec_finish.setEnabled(True)
         else:
             import tempfile
-            self.audio_temp_path = str(Path(tempfile.gettempdir()) / f"class_audio_{int(time.time())}.m4a")
+
+            stamp = int(time.time())
+            self._audio_recording_error = None
+            self.audio_temp_path = str(Path(tempfile.gettempdir()) / f"class_audio_{stamp}.m4a")
+            self.camera_temp_path = None
+            self.recorded_camera_path = None
+            self._camera_recording_active = False
+
+            media_format = QMediaFormat()
+            media_format.setFileFormat(QMediaFormat.FileFormat.Mpeg4Audio)
+            media_format.setAudioCodec(QMediaFormat.AudioCodec.AAC)
+            self.recorder.setMediaFormat(media_format)
             self.recorder.setOutputLocation(QUrl.fromLocalFile(self.audio_temp_path))
+
+            if hasattr(self, "lbl_studio_cam_warning"):
+                self.lbl_studio_cam_warning.hide()
+
+            # Start camera recording if camera is enabled and running
+            if self.chk_enable_camera.isChecked():
+                if not self.camera_controller.is_active and self.camera_controller.state != CameraState.STARTING:
+                    self.camera_controller.start_camera(self._selected_camera_device())
+                if self.camera_controller.state in (CameraState.ACTIVE, CameraState.STARTING):
+                    cam_out = str(Path(tempfile.gettempdir()) / f"class_camera_{stamp}.mp4")
+                    if self.camera_controller.start_recording(cam_out, fps=25):
+                        self.camera_temp_path = cam_out
+                        self._camera_recording_active = True
 
             self.recorder.record()
             self.is_recording = True
+            self._is_paused = False
             self.record_start_time = time.time()
             self.slide_start_time = time.time()
+            self._record_mono_start = time.monotonic()
+            self._pause_mono_start = 0.0
+            self._paused_total_sec = 0.0
+            self._slide_active_start = 0.0
+            self._segment_active_start = 0.0
             self.recorded_slide_durations = []
-            self.segments = []; self.segment_dir = None; self.segment_start = time.time()
+            self.has_scene_segments = self.studio_scene != "slide"
+            self.segments = []
+            self.segment_dir = None
+            self.segment_start = time.time()
             try:
                 self.segments.append({"image": self._frame_image_path(), "duration": 5.0})
-            except Exception:
+            except Exception as exc:
+                logger.warning("Failed to capture initial studio segment frame: %s", exc)
                 self.segments = []
 
-            self.lbl_rec_indicator.setText("🔴 GRAVANDO AULA")
+            if self._camera_recording_active:
+                self.lbl_rec_indicator.setText("🔴 GRAVANDO AULA · 📷 Câmera gravando")
+            else:
+                self.lbl_rec_indicator.setText("🔴 GRAVANDO AULA (somente slides)")
             apply_style(self.lbl_rec_indicator, "font-weight: 800; color: @danger@; font-size: 13px;")
             self.record_timer.start()
 
             self.btn_rec_start.setEnabled(False)
             self.btn_rec_pause.setEnabled(True)
+            self.btn_rec_pause.setText("⏸ Pausar")
             self.btn_rec_finish.setEnabled(True)
+            if hasattr(self, "studio_combo_cams"):
+                self.studio_combo_cams.setEnabled(False)
+            if hasattr(self, "btn_studio_toggle_camera"):
+                self.btn_studio_toggle_camera.setEnabled(False)
 
     def _pause_recording(self):
         if self.visual_mode == "screen":
             return
-        if self.is_recording:
+        if self.is_recording and not self._is_paused:
             self.recorder.pause()
+            self.camera_controller.pause_recording()
+            self._pause_mono_start = time.monotonic()
+            self._is_paused = True
             self.is_recording = False
             self.lbl_rec_indicator.setText("⏸ PAUSADO")
             apply_style(self.lbl_rec_indicator, "font-weight: 800; color: @warning@; font-size: 13px;")
             self.btn_rec_pause.setText("▶ Retomar")
-        else:
-            self.recorder.record()
+        elif self._is_paused:
+            if self._pause_mono_start > 0.0:
+                self._paused_total_sec += max(0.0, time.monotonic() - self._pause_mono_start)
+                self._pause_mono_start = 0.0
+            self._is_paused = False
             self.is_recording = True
-            self.lbl_rec_indicator.setText("🔴 GRAVANDO AULA")
+            self.recorder.record()
+            self.camera_controller.resume_recording()
+            if self.camera_controller.is_recording:
+                self.lbl_rec_indicator.setText("🔴 GRAVANDO AULA · 📷 Câmera gravando")
+            else:
+                self.lbl_rec_indicator.setText("🔴 GRAVANDO AULA (somente slides)")
             apply_style(self.lbl_rec_indicator, "font-weight: 800; color: @danger@; font-size: 13px;")
             self.btn_rec_pause.setText("⏸ Pausar")
 
     def _update_record_time_display(self):
         if self.is_recording:
-            elapsed = time.time() - self.record_start_time
+            elapsed = self._active_recording_elapsed()
             self.lbl_rec_timer.setText(format_duration(elapsed))
 
     def _stop_recording_discard(self):
@@ -921,18 +1215,28 @@ class RecordClassView(QWidget):
                         pass
         else:
             self.recorder.stop()
+            self._wait_audio_recorder_stopped(timeout_ms=3000)
+            self.camera_controller.stop_recording(discard=True)
 
         self.is_recording = False
+        self._is_paused = False
+        self._camera_recording_active = False
         self.lbl_rec_indicator.setText("⚪ Não Gravando")
         apply_style(self.lbl_rec_indicator, "color: @muted@;")
         self.btn_rec_start.setEnabled(True)
         self.btn_rec_pause.setEnabled(False)
+        self.btn_rec_pause.setText("⏸ Pausar")
         self.btn_rec_finish.setEnabled(False)
+        if hasattr(self, "studio_combo_cams"):
+            self.studio_combo_cams.setEnabled(True)
+        if hasattr(self, "btn_studio_toggle_camera"):
+            self.btn_studio_toggle_camera.setEnabled(True)
 
     def _finish_recording(self):
         if self.visual_mode == "screen":
             self.record_timer.stop()
             self.is_recording = False
+            self._is_paused = False
             raw_video = ""
             if self.screen_recorder:
                 raw_video = self.screen_recorder.stop()
@@ -985,16 +1289,49 @@ class RecordClassView(QWidget):
             self.worker.start()
             return
 
-        # Slides mode:
-        now = time.time()
+        # Slides mode: close active timers cleanly before stopping recorders
+        active_total = self._active_recording_elapsed()
         if self.segments:
-            self.segments[-1]["duration"] = max(0.5, now - self.segment_start)
-        last_dur = now - self.slide_start_time
+            self.segments[-1]["duration"] = max(0.5, active_total - self._segment_active_start)
+        last_dur = max(0.5, active_total - self._slide_active_start)
         self.recorded_slide_durations.append(last_dur)
 
         self.record_timer.stop()
-        self.recorder.stop()
         self.is_recording = False
+        self._is_paused = False
+        self.btn_rec_start.setEnabled(True)
+        self.btn_rec_pause.setEnabled(False)
+        self.btn_rec_pause.setText("⏸ Pausar")
+        self.btn_rec_finish.setEnabled(False)
+        if hasattr(self, "studio_combo_cams"):
+            self.studio_combo_cams.setEnabled(True)
+        if hasattr(self, "btn_studio_toggle_camera"):
+            self.btn_studio_toggle_camera.setEnabled(True)
+
+        # Finalize camera MP4 first (preserving any already-captured footage on error)
+        cam_stats = self.camera_controller.stop_recording(discard=False)
+        self._camera_recording_active = False
+        if cam_stats and cam_stats.has_valid_video:
+            self.recorded_camera_path = cam_stats.output_path
+        else:
+            self.recorded_camera_path = None
+            if cam_stats and cam_stats.had_error:
+                logger.warning("Camera recording ended with error: %s", cam_stats.error_message)
+
+        # Finalize audio recording and wait for QMediaRecorder to flush to disk
+        self.recorder.stop()
+        self._wait_audio_recorder_stopped(timeout_ms=5000)
+        actual_audio = self.recorder.actualLocation().toLocalFile() or self.audio_temp_path
+        if actual_audio and os.path.isfile(actual_audio):
+            self.audio_temp_path = actual_audio
+
+        # Align final segment duration with probed audio duration to prevent A/V cutoff
+        if self.audio_temp_path and os.path.isfile(self.audio_temp_path) and self.segments:
+            probed_audio_dur = get_video_duration(self.audio_temp_path)
+            if probed_audio_dur > 0.5:
+                prior_sum = sum(float(s["duration"]) for s in self.segments[:-1])
+                if probed_audio_dur > prior_sum + 0.2:
+                    self.segments[-1]["duration"] = round(probed_audio_dur - prior_sum, 3)
 
         # If background music was not chosen, ask if user wants it now
         if not self.bgm_path:
@@ -1022,40 +1359,54 @@ class RecordClassView(QWidget):
             suffix = f"{self.video_format}"
         out_path = str(pdf_p.parent / f"{pdf_p.stem}_aula_gravada_{suffix}.mp4")
 
-        # Map slide durations
-        count = self.pdf_info.page_count
-        if len(self.recorded_slide_durations) < count:
-            # fill remainder
-            while len(self.recorded_slide_durations) < count:
-                self.recorded_slide_durations.append(5.0)
-        elif len(self.recorded_slide_durations) > count:
-            self.recorded_slide_durations = self.recorded_slide_durations[:count]
-
         # Switch to Result View and start worker
         self.stack.setCurrentIndex(2)
         self.lbl_result_icon.setText("⏳")
-        self.lbl_result_title.setText("Renderizando sua Videoaula...")
+        self.lbl_result_title.setText(
+            "Renderizando sua Videoaula (com câmera)..." if self.recorded_camera_path else "Renderizando sua Videoaula..."
+        )
         self.render_progress_bar.setValue(0)
         self.result_btn_container.hide()
 
         if getattr(self, "has_scene_segments", False) and self.segments:
-            self.stack.setCurrentIndex(2)
-            self.lbl_result_icon.setText("⏳")
-            self.lbl_result_title.setText("Renderizando sua Videoaula (com cenas)...")
-            self.render_progress_bar.setValue(0)
-            self.result_btn_container.hide()
-            self.worker = StudioRenderWorker(self.segments, self.audio_temp_path, out_path, parent=self)
+            self.lbl_result_title.setText(
+                "Renderizando sua Videoaula (cenas + câmera)..."
+                if self.recorded_camera_path
+                else "Renderizando sua Videoaula (com cenas)..."
+            )
+            self.worker = StudioRenderWorker(
+                self.segments,
+                self.audio_temp_path,
+                out_path,
+                camera_video_path=self.recorded_camera_path,
+                parent=self,
+            )
             self.worker.progress_changed.connect(self._on_render_progress)
             self.worker.render_finished.connect(self._on_render_finished)
             self.worker.render_error.connect(self._on_render_error)
+            self.worker.render_cancelled.connect(self._on_render_cancelled)
             self.btn_cancel_render.show()
             self.worker.start()
             return
 
+        # Use recorded visual segments when available (preserves exact slides visited & duration)
+        segment_images = None
+        render_durations = list(self.recorded_slide_durations)
+        if self.segments and all(os.path.isfile(s["image"]) for s in self.segments):
+            segment_images = [s["image"] for s in self.segments]
+            render_durations = [float(s["duration"]) for s in self.segments]
+        else:
+            count = self.pdf_info.page_count
+            if len(render_durations) < count:
+                while len(render_durations) < count:
+                    render_durations.append(5.0)
+            elif len(render_durations) > count:
+                render_durations = render_durations[:count]
+
         sub_lang = self.combo_sub_lang.currentData()
         self.worker = ClassVideoRenderWorker(
             pdf_path=self.pdf_info.file_path,
-            durations=self.recorded_slide_durations,
+            durations=render_durations,
             audio_path=self.audio_temp_path,
             output_path=out_path,
             class_title=self.edit_title.text().strip(),
@@ -1070,6 +1421,10 @@ class RecordClassView(QWidget):
             intro_video_path=self.intro_video_path,
             outro_mode=self.outro_mode,
             outro_video_path=self.outro_video_path,
+            avatar_video_path=self.recorded_camera_path,
+            custom_bg_path=self.custom_bg_path,
+            segment_images=segment_images,
+            loop_avatar=False,
             parent=self,
         )
         self.worker.progress_changed.connect(self._on_render_progress)
@@ -1262,15 +1617,17 @@ class RecordClassView(QWidget):
     def _segment_boundary(self):
         if not getattr(self, "is_recording", False) or self.visual_mode != "slides" or not self.pdf_info:
             return
-        now = time.time()
+        active_now = self._active_recording_elapsed()
         try:
             image = self._frame_image_path()
         except Exception as exc:
-            logger.warning("Segment frame failed: %s", exc); return
+            logger.warning("Segment frame failed: %s", exc)
+            return
         if self.segments:
-            self.segments[-1]["duration"] = max(0.5, now - self.segment_start)
+            self.segments[-1]["duration"] = max(0.5, active_now - self._segment_active_start)
         self.segments.append({"image": image, "duration": 5.0})
-        self.segment_start = now
+        self._segment_active_start = active_now
+        self.segment_start = time.time()
 
     # Keyboard navigation during live studio
     def keyPressEvent(self, event: QKeyEvent):

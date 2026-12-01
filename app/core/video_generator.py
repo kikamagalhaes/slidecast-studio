@@ -21,6 +21,7 @@ def generate_video(
     fps: int = 30,
     progress_callback: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    camera_video_path: Optional[str] = None,
 ) -> str:
     """
     Combines slide images and audio into a high-quality MP4 video using FFmpeg.
@@ -78,30 +79,65 @@ def generate_video(
         ffmpeg_threads = max(1, int(os.environ.get("FFMPEG_THREADS", "2")))
     except ValueError:
         ffmpeg_threads = 2
-    cmd = [
-        ffmpeg_path,
-        "-y",
-        "-threads", str(ffmpeg_threads),
-        "-f", "concat",
-        "-safe", "0",
-        "-i", concat_file_path,
-        "-i", str(Path(audio_path).resolve()),
-        "-vf", video_filter,
-        "-r", str(fps),
-        "-c:v", "libx264",
-        "-preset", "medium",
-        "-crf", "20",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
-        "-shortest",
-        # Sparse concat frames can outlive audio due to FFmpeg mux buffering.
-        # Never encode beyond the visual timeline requested by the project.
-        "-t", f"{total_expected_duration:.4f}",
-        "-progress", "pipe:1",
-        str(out_file),
-    ]
+    has_camera = bool(camera_video_path and Path(camera_video_path).is_file())
+    if has_camera:
+        pip_max_w = max(160, int(w * 0.20) & ~1)
+        pip_max_h = max(90, int(h * 0.20) & ~1)
+        filter_complex = (
+            f"[0:v]{video_filter}[base_v];"
+            f"[2:v]fps={fps},scale={pip_max_w}:{pip_max_h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"setsar=1,format=yuv420p,pad=iw+4:ih+4:2:2:color=white@0.85,setpts=PTS-STARTPTS[cam_pip];"
+            f"[base_v][cam_pip]overlay=W-w-24:H-h-24:eof_action=pass[vout]"
+        )
+        cmd = [
+            ffmpeg_path,
+            "-y",
+            "-threads", str(ffmpeg_threads),
+            "-f", "concat",
+            "-safe", "0",
+            "-i", concat_file_path,
+            "-i", str(Path(audio_path).resolve()),
+            "-i", str(Path(camera_video_path).resolve()),
+            "-filter_complex", filter_complex,
+            "-map", "[vout]",
+            "-map", "1:a",
+            "-r", str(fps),
+            "-c:v", "libx264",
+            "-preset", "medium",
+            "-crf", "20",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            "-t", f"{total_expected_duration:.4f}",
+            "-progress", "pipe:1",
+            str(out_file),
+        ]
+    else:
+        cmd = [
+            ffmpeg_path,
+            "-y",
+            "-threads", str(ffmpeg_threads),
+            "-f", "concat",
+            "-safe", "0",
+            "-i", concat_file_path,
+            "-i", str(Path(audio_path).resolve()),
+            "-vf", video_filter,
+            "-r", str(fps),
+            "-c:v", "libx264",
+            "-preset", "medium",
+            "-crf", "20",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            "-shortest",
+            # Sparse concat frames can outlive audio due to FFmpeg mux buffering.
+            # Never encode beyond the visual timeline requested by the project.
+            "-t", f"{total_expected_duration:.4f}",
+            "-progress", "pipe:1",
+            str(out_file),
+        ]
 
     # stderr goes to a temp file (not a pipe): FFmpeg is chatty and an
     # undrained pipe would eventually block the encoder mid-render.

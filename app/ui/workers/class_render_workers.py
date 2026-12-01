@@ -238,6 +238,8 @@ class ClassVideoRenderWorker(QThread):
         outro_video_path: Optional[str] = None,
         avatar_video_path: Optional[str] = None,
         custom_bg_path: Optional[str] = None,
+        segment_images: Optional[List[str]] = None,
+        loop_avatar: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -259,6 +261,8 @@ class ClassVideoRenderWorker(QThread):
         self.outro_video_path = outro_video_path
         self.avatar_video_path = avatar_video_path
         self.custom_bg_path = custom_bg_path
+        self.segment_images = list(segment_images) if segment_images else None
+        self.loop_avatar = bool(loop_avatar)
         self._cancelled = False
 
     def cancel(self):
@@ -269,13 +273,17 @@ class ClassVideoRenderWorker(QThread):
             import tempfile
             temp_dir = Path(tempfile.mkdtemp(prefix="class_render_"))
 
-            self.progress_changed.emit(0.05, "Extraindo slides da apresentação...")
-            images = render_all_slides_to_dir(
-                file_path=self.pdf_path,
-                output_dir=temp_dir,
-                target_dpi=150,
-                cancel_check=lambda: self._cancelled,
-            )
+            if self.segment_images and len(self.segment_images) == len(self.durations):
+                self.progress_changed.emit(0.05, "Preparando cenas e slides gravados...")
+                images = [Path(p) for p in self.segment_images]
+            else:
+                self.progress_changed.emit(0.05, "Extraindo slides da apresentação...")
+                images = render_all_slides_to_dir(
+                    file_path=self.pdf_path,
+                    output_dir=temp_dir,
+                    target_dpi=150,
+                    cancel_check=lambda: self._cancelled,
+                )
 
             if self._cancelled:
                 self.render_cancelled.emit()
@@ -326,6 +334,7 @@ class ClassVideoRenderWorker(QThread):
                 intro_duration=3.5,
                 outro_duration=3.5,
                 fps=30,
+                loop_avatar=self.loop_avatar,
                 progress_callback=progress_cb,
                 cancel_check=lambda: self._cancelled,
             )

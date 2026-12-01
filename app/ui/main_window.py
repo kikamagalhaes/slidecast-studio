@@ -171,7 +171,11 @@ class MainWindow(QMainWindow):
 
     def _recording_active(self):
         return any(recorder.recorderState() != QMediaRecorder.StoppedState for recorder in self.findChildren(QMediaRecorder)) or any(
-            bool(getattr(view, "is_recording", False) or getattr(view, "is_voice_recording", False))
+            bool(
+                getattr(view, "is_recording", False)
+                or getattr(view, "_is_paused", False)
+                or getattr(view, "is_voice_recording", False)
+            )
             for view in (self.record_class_view, self.record_meet_view, self.record_podcast_view)
         )
 
@@ -180,6 +184,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Gravação em andamento", "Finalize a gravação nos controles do estúdio antes de trocar de área.")
             self.navigation.setCurrentIndex(self.stack.currentIndex())
             return
+        if index != MainView.RECORD_CLASS and hasattr(self.record_class_view, "release_camera"):
+            self.record_class_view.release_camera()
         self.stack.setCurrentIndex(index)
         if index != MainView.CREATE_VIDEO:
             self.create_video_view.player.pause()
@@ -216,4 +222,6 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.create_video_view.player.stop()
+        if hasattr(self.record_class_view, "release_camera"):
+            self.record_class_view.release_camera()
         event.accept()

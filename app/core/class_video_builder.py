@@ -323,6 +323,7 @@ def build_class_video(
     intro_duration: float = 3.5,
     outro_duration: float = 3.5,
     fps: int = 30,
+    loop_avatar: bool = True,
     progress_callback: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> str:
@@ -423,7 +424,10 @@ def build_class_video(
         avatar_idx = None
         if has_avatar:
             avatar_idx = curr_in_idx
-            cmd.extend(["-stream_loop", "-1", "-i", str(Path(avatar_video_path).resolve())])
+            if loop_avatar:
+                cmd.extend(["-stream_loop", "-1", "-i", str(Path(avatar_video_path).resolve())])
+            else:
+                cmd.extend(["-i", str(Path(avatar_video_path).resolve())])
             curr_in_idx += 1
 
         # Input (Optional): Custom Background Image
@@ -488,19 +492,20 @@ def build_class_video(
 
                 # 3. Presenter overlay in center (1040x584 at x=20, y=520)
                 pres_y = 500 if video_format == "shorts" else 530
+                pres_chain = (
+                    f"fps={fps},scale=1040:584:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                    f"setsar=1,pad=1040:584:(ow-iw)/2:(oh-ih)/2:color=black,"
+                    f"drawbox=0:0:1040:584:color=white@0.8:t=3,format=yuv420p"
+                )
                 if delay_sec > 0:
                     fc_parts.append(
-                        f"[av_fg_in]scale=1040:584:force_original_aspect_ratio=decrease,"
-                        f"pad=1040:584:(ow-iw)/2:(oh-ih)/2:color=black,"
-                        f"drawbox=0:0:1040:584:color=white@0.8:t=3,setpts=PTS-STARTPTS+{delay_sec}/TB[pres_fg];"
-                        f"[base_v][pres_fg]overlay=20:{pres_y}:enable='between(t,{delay_sec},{main_active_end})':repeatlast=0[curr_pres_v]"
+                        f"[av_fg_in]{pres_chain},setpts=PTS-STARTPTS+{delay_sec}/TB[pres_fg];"
+                        f"[base_v][pres_fg]overlay=20:{pres_y}:enable='between(t,{delay_sec},{main_active_end})':eof_action=pass[curr_pres_v]"
                     )
                 else:
                     fc_parts.append(
-                        f"[av_fg_in]scale=1040:584:force_original_aspect_ratio=decrease,"
-                        f"pad=1040:584:(ow-iw)/2:(oh-ih)/2:color=black,"
-                        f"drawbox=0:0:1040:584:color=white@0.8:t=3[pres_fg];"
-                        f"[base_v][pres_fg]overlay=20:{pres_y}:enable='lte(t,{main_active_end})':repeatlast=0[curr_pres_v]"
+                        f"[av_fg_in]{pres_chain},setpts=PTS-STARTPTS[pres_fg];"
+                        f"[base_v][pres_fg]overlay=20:{pres_y}:enable='lte(t,{main_active_end})':eof_action=pass[curr_pres_v]"
                     )
 
                 curr_v = "curr_pres_v"
@@ -559,22 +564,25 @@ def build_class_video(
 
                 curr_v = "base_v"
 
-                # Avatar overlay in lower section
+                # Avatar / Webcam overlay in lower section (aspect ratio preserved)
                 if has_avatar and avatar_idx is not None:
                     delay_sec = intro_duration if has_auto_intro else 0.0
                     main_active_end = total_expected_sec - (outro_duration if has_auto_outro else 0.0)
 
-                    # Avatar dimensions: 500x280, placed in center below slide
                     av_y = 900 if video_format == "shorts" else 940
+                    pip_chain = (
+                        f"fps={fps},scale=500:280:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                        f"setsar=1,format=yuv420p,pad=iw+6:ih+6:3:3:color=white@0.85"
+                    )
                     if delay_sec > 0:
                         fc_parts.append(
-                            f"[{avatar_idx}:v]scale=500:280,drawbox=0:0:500:280:color=white@0.8:t=3,setpts=PTS-STARTPTS+{delay_sec}/TB[pip];"
-                            f"[{curr_v}][pip]overlay=290:{av_y}:enable='between(t,{delay_sec},{main_active_end})':repeatlast=0[v_pip]"
+                            f"[{avatar_idx}:v]{pip_chain},setpts=PTS-STARTPTS+{delay_sec}/TB[pip];"
+                            f"[{curr_v}][pip]overlay=(W-w)/2:{av_y}:enable='between(t,{delay_sec},{main_active_end})':eof_action=pass[v_pip]"
                         )
                     else:
                         fc_parts.append(
-                            f"[{avatar_idx}:v]scale=500:280,drawbox=0:0:500:280:color=white@0.8:t=3[pip];"
-                            f"[{curr_v}][pip]overlay=290:{av_y}:enable='lte(t,{main_active_end})':repeatlast=0[v_pip]"
+                            f"[{avatar_idx}:v]{pip_chain},setpts=PTS-STARTPTS[pip];"
+                            f"[{curr_v}][pip]overlay=(W-w)/2:{av_y}:enable='lte(t,{main_active_end})':eof_action=pass[v_pip]"
                         )
                     curr_v = "v_pip"
 
@@ -608,15 +616,19 @@ def build_class_video(
             if has_avatar and avatar_idx is not None:
                 delay_sec = intro_duration if has_auto_intro else 0.0
                 main_active_end = total_expected_sec - (outro_duration if has_auto_outro else 0.0)
+                pip_chain = (
+                    f"fps={fps},scale=384:216:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                    f"setsar=1,format=yuv420p,pad=iw+4:ih+4:2:2:color=white@0.85"
+                )
                 if delay_sec > 0:
                     fc_parts.append(
-                        f"[{avatar_idx}:v]scale=384:216,drawbox=0:0:384:216:color=white@0.8:t=2,setpts=PTS-STARTPTS+{delay_sec}/TB[pip];"
-                        f"[{curr_v}][pip]overlay=W-w-24:H-h-24:enable='between(t,{delay_sec},{main_active_end})':repeatlast=0[v_pip]"
+                        f"[{avatar_idx}:v]{pip_chain},setpts=PTS-STARTPTS+{delay_sec}/TB[pip];"
+                        f"[{curr_v}][pip]overlay=W-w-24:H-h-24:enable='between(t,{delay_sec},{main_active_end})':eof_action=pass[v_pip]"
                     )
                 else:
                     fc_parts.append(
-                        f"[{avatar_idx}:v]scale=384:216,drawbox=0:0:384:216:color=white@0.8:t=2[pip];"
-                        f"[{curr_v}][pip]overlay=W-w-24:H-h-24:enable='lte(t,{main_active_end})':repeatlast=0[v_pip]"
+                        f"[{avatar_idx}:v]{pip_chain},setpts=PTS-STARTPTS[pip];"
+                        f"[{curr_v}][pip]overlay=W-w-24:H-h-24:enable='lte(t,{main_active_end})':eof_action=pass[v_pip]"
                     )
                 curr_v = "v_pip"
 
