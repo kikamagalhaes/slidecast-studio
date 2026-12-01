@@ -1,40 +1,40 @@
 {
-  "version": "1.2.1",
+  "version": "1.2.2",
   "status": "published",
-  "release_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/tag/v1.2.1",
-  "published_at": "2026-11-20T00:00:00Z",
+  "release_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/tag/v1.2.2",
+  "published_at": "2026-12-01T00:45:00Z",
   "platforms": {
     "windows": {
       "name": "Windows 10/11 x64",
       "arch": "x64",
       "format": "zip",
-      "size_bytes": 182783031,
-      "sha256": "00e524e57cfabe6d5f9fb1053494e8c155a42ff02c929cbe0448fc86d02540f1",
+      "size_bytes": 182843383,
+      "sha256": "e513fa75ca105d7087e42f92fca8f6a7d2f70924b8ccafca885f6a12c374d269",
       "url": "https://kikamagalhaes.com.br/slidecast/downloads/SlideCastStudio-windows-x64.zip",
-      "fallback_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.1/SlideCastStudio-windows-x64.zip",
+      "fallback_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.2/SlideCastStudio-windows-x64.zip",
       "checksum_url": "https://kikamagalhaes.com.br/slidecast/downloads/SlideCastStudio-windows-x64.sha256",
-      "self_test_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.1/SlideCastStudio-windows-x64-self-test.json"
+      "self_test_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.2/SlideCastStudio-windows-x64-self-test.json"
     },
     "linux": {
       "name": "Ubuntu 24.04 x64",
       "arch": "x64",
       "format": "tar.gz",
-      "size_bytes": 226703002,
-      "sha256": "0a16f91ec835a48f331ed6a7f21a0672afbdf468d092c135915fab52a162f9cf",
+      "size_bytes": 233186275,
+      "sha256": "d04211fe77f29ef4e5907786fa0d5386b2f4a57f778f84368f67acbd88956ae9",
       "url": "https://kikamagalhaes.com.br/slidecast/downloads/SlideCastStudio-linux-x64.tar.gz",
-      "fallback_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.1/SlideCastStudio-linux-x64.tar.gz",
+      "fallback_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.2/SlideCastStudio-linux-x64.tar.gz",
       "checksum_url": "https://kikamagalhaes.com.br/slidecast/downloads/SlideCastStudio-linux-x64.sha256",
-      "self_test_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.1/SlideCastStudio-linux-x64-self-test.json"
+      "self_test_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.2/SlideCastStudio-linux-x64-self-test.json"
     },
     "macos": {
       "name": "macOS 15 Apple Silicon",
       "arch": "arm64",
       "format": "dmg",
-      "size_bytes": 118215924,
-      "sha256": "782d6121acb93bb8fbefdab5f2bccc5048f55d2ed4f7500c896c7f0e6596d4f7",
-      "url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.0/SlideCastStudio-macos-arm64.dmg",
-      "checksum_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.0/SlideCastStudio-macos-arm64.sha256",
-      "self_test_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.0/SlideCastStudio-macos-arm64-self-test.json"
+      "size_bytes": 118934187,
+      "sha256": "0975a106e19982e95389ea2f7568e957933d0d8c75e087ab8f2290b0b069ad70",
+      "url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.2/SlideCastStudio-macos-arm64.dmg",
+      "checksum_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.2/SlideCastStudio-macos-arm64.sha256",
+      "self_test_url": "https://github.com/kikamagalhaes/slidecast-studio/releases/download/v1.2.2/SlideCastStudio-macos-arm64-self-test.json"
     }
   }
 }
